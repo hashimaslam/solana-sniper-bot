@@ -33,3 +33,4 @@ rand = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+solana-account-decoder = { workspace = true }

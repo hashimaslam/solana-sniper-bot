@@ -35,6 +35,21 @@ const CREATOR_OFFSET: usize = BONDING_CURVE_MIN_LEN; // 49
 const MAYHEM_OFFSET: usize = CREATOR_OFFSET + 32; // 81
 const CASHBACK_OFFSET: usize = MAYHEM_OFFSET + 1; // 82
 const QUOTE_MINT_OFFSET: usize = CASHBACK_OFFSET + 1; // 83
+/// Appended by the block 0 tax upgrade (curve grows 166 -> 206 bytes).
+const CREATED_AT_SLOT_OFFSET: usize = 166;
+const TAX_EXEMPT_CREATOR_OFFSET: usize = 174;
+
+/// Offset of `Global::block0_tax_bps` (last field; account is 1104 bytes).
+pub const GLOBAL_BLOCK0_TAX_OFFSET: usize = 1096;
+
+/// Read `Global::block0_tax_bps` from the pump `Global` account.
+/// Older, shorter accounts have no tax.
+pub fn block0_tax_bps(global_data: &[u8]) -> u64 {
+    global_data
+        .get(GLOBAL_BLOCK0_TAX_OFFSET..GLOBAL_BLOCK0_TAX_OFFSET + 8)
+        .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        .unwrap_or(0)
+}
 
 /// Snapshot of a pump.fun bonding curve account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +69,10 @@ pub struct BondingCurveState {
     pub is_cashback_coin: bool,
     /// Quote mint; all-zero means SOL.
     pub quote_mint: [u8; 32],
+    /// Slot the coin was created in (0 on curves older than the block 0 tax).
+    pub created_at_slot: u64,
+    /// The one wallet exempt from the block 0 tax.
+    pub tax_exempt_creator: [u8; 32],
 }
 
 impl BondingCurveState {
@@ -71,7 +90,21 @@ impl BondingCurveState {
             is_mayhem_mode: false,
             is_cashback_coin: false,
             quote_mint: [0; 32],
+            created_at_slot: 0,
+            tax_exempt_creator: [0; 32],
         }
+    }
+
+    /// Fee in bps for a trade by `user` at `slot`: the base pump fee, plus the
+    /// block 0 tax if the trade lands in the coin's creation slot and `user`
+    /// isn't the exempt creator. Curves from before the upgrade
+    /// (`created_at_slot == 0`) never pay it.
+    pub fn fee_bps_for(&self, user: &[u8; 32], slot: u64, block0_tax_bps: u64) -> u64 {
+        let taxed = block0_tax_bps > 0
+            && self.created_at_slot != 0
+            && slot <= self.created_at_slot
+            && *user != self.tax_exempt_creator;
+        DEFAULT_FEE_BPS + if taxed { block0_tax_bps } else { 0 }
     }
 
     /// `true` if the curve is priced in SOL (the only quote we trade).
@@ -111,6 +144,11 @@ impl BondingCurveState {
             is_mayhem_mode: flag(MAYHEM_OFFSET),
             is_cashback_coin: flag(CASHBACK_OFFSET),
             quote_mint: bytes32(QUOTE_MINT_OFFSET),
+            created_at_slot: data
+                .get(CREATED_AT_SLOT_OFFSET..CREATED_AT_SLOT_OFFSET + 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+                .unwrap_or(0),
+            tax_exempt_creator: bytes32(TAX_EXEMPT_CREATOR_OFFSET),
         })
     }
 
@@ -212,6 +250,42 @@ mod tests {
         let data = include_bytes!("../tests/fixtures/curve_token_quoted.bin");
         let c = BondingCurveState::from_account_data(data).unwrap();
         assert!(!c.is_sol_quoted());
+    }
+
+    #[test]
+    fn block0_tax_rules() {
+        let mut c = BondingCurveState::initial();
+        let creator = [7u8; 32];
+        let other = [9u8; 32];
+        c.created_at_slot = 1_000;
+        c.tax_exempt_creator = creator;
+        // Creation slot, non-creator: taxed. Creator: never. Next slot: not.
+        assert_eq!(c.fee_bps_for(&other, 1_000, 100), DEFAULT_FEE_BPS + 100);
+        assert_eq!(c.fee_bps_for(&creator, 1_000, 100), DEFAULT_FEE_BPS);
+        assert_eq!(c.fee_bps_for(&other, 1_001, 100), DEFAULT_FEE_BPS);
+        // Rate 0 or a pre-upgrade curve: no tax.
+        assert_eq!(c.fee_bps_for(&other, 1_000, 0), DEFAULT_FEE_BPS);
+        c.created_at_slot = 0;
+        assert_eq!(c.fee_bps_for(&other, 0, 100), DEFAULT_FEE_BPS);
+    }
+
+    #[test]
+    fn parses_block0_fields() {
+        let mut data = include_bytes!("../tests/fixtures/curve_sol.bin").to_vec();
+        assert_eq!(BondingCurveState::from_account_data(&data).unwrap().created_at_slot, 0);
+        data.resize(206, 0);
+        data[166..174].copy_from_slice(&479_000_000u64.to_le_bytes());
+        data[174..206].copy_from_slice(&[5u8; 32]);
+        let c = BondingCurveState::from_account_data(&data).unwrap();
+        assert_eq!(c.created_at_slot, 479_000_000);
+        assert_eq!(c.tax_exempt_creator, [5u8; 32]);
+    }
+
+    /// Live Global account (1104 bytes) captured 2026-12-09: tax is 100 bps.
+    #[test]
+    fn reads_block0_tax_from_global() {
+        assert_eq!(block0_tax_bps(include_bytes!("../tests/fixtures/pump_global.bin")), 100);
+        assert_eq!(block0_tax_bps(&[0u8; 1096]), 0);
     }
 
     /// The fee constant must match what mainnet charged:

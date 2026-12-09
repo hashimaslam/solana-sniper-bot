@@ -128,6 +128,25 @@ impl TransactionBuilder {
     }
 }
 
+/// Where a position is sold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Venue {
+    /// Still trading on the pump.fun bonding curve.
+    BondingCurve,
+    /// Curve completed and migrated to PumpSwap.
+    PumpSwap,
+    /// Curve completed but the PumpSwap pool doesn't exist yet. Retry soon.
+    AwaitingMigration,
+}
+
+/// Result of [`Executor::quote_exit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitQuote {
+    pub venue: Venue,
+    /// Lamports received for selling the position now (0 while awaiting migration).
+    pub value_lamports: u64,
+}
+
 /// Trait for transaction executors.
 #[async_trait::async_trait]
 pub trait Executor: Send + Sync {
@@ -149,6 +168,10 @@ pub trait Executor: Send + Sync {
 
     /// Current on-chain curve state for the pool (used for pricing).
     async fn curve_state(&self, pool: &sniper_core::Pool) -> Result<sniper_core::BondingCurveState>;
+
+    /// Where a position can be sold right now and what selling `tokens`
+    /// would return (after fees). Used to mark positions to market.
+    async fn quote_exit(&self, pool: &sniper_core::Pool, tokens: u64) -> Result<ExitQuote>;
 
     /// Raw token balance the wallet holds for the pool's mint. A missing
     /// token account is a balance of 0.

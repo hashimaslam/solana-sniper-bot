@@ -13,7 +13,7 @@ use sniper_core::{
     config::PositionConfig, curve, programs, BondingCurveState, Error, ExecutionResult, Pool,
     PoolType, Result,
 };
-use sniper_executor::Executor;
+use sniper_executor::{Executor, ExitQuote, Venue};
 use sniper_position::{
     ExitReason, PositionEvent, PositionManager, PositionStatus, PositionStore, RestoreSummary,
 };
@@ -23,6 +23,10 @@ struct MockExec {
     curve: Mutex<BondingCurveState>,
     sells: Mutex<Vec<(u64, f64)>>,
     fail_sells: AtomicU32,
+    /// After migration: Some((base, quote)) reserves of the PumpSwap pool.
+    /// `None` with a complete curve = pool not created yet.
+    amm: Mutex<Option<(u64, u64)>>,
+    amm_sells: AtomicU32,
     /// Per-mint wallet balances for `token_balance`; `None` = RPC error.
     balances: Mutex<std::collections::HashMap<Pubkey, Option<u64>>>,
 }
@@ -36,6 +40,8 @@ impl MockExec {
             sells: Mutex::new(vec![]),
             fail_sells: AtomicU32::new(0),
             balances: Mutex::new(Default::default()),
+            amm: Mutex::new(None),
+            amm_sells: AtomicU32::new(0),
         })
     }
 
@@ -59,6 +65,12 @@ impl MockExec {
     fn sell_count(&self) -> usize {
         self.sells.lock().len()
     }
+}
+
+/// Constant-product sell with a 1.25% fee (stand-in for PumpSwap tiers).
+fn amm_value(base: u64, quote: u64, tokens: u64) -> u64 {
+    let gross = (quote as u128 * tokens as u128 / (base as u128 + tokens as u128)) as u64;
+    gross - gross * 125 / 10_000
 }
 
 fn result(ok: bool, tokens: Option<u64>, lamports: u64) -> ExecutionResult {
@@ -85,8 +97,32 @@ impl Executor for MockExec {
             self.fail_sells.fetch_sub(1, Ordering::SeqCst);
             return Ok(result(false, None, 0));
         }
-        let out = self.curve.lock().sell_quote(tokens, curve::DEFAULT_FEE_BPS);
-        Ok(result(true, None, out))
+        let c = *self.curve.lock();
+        if c.complete {
+            // Mirrors the real executor: route to PumpSwap, or fail if no pool yet.
+            return Ok(match *self.amm.lock() {
+                Some((b, q)) => {
+                    self.amm_sells.fetch_add(1, Ordering::SeqCst);
+                    result(true, None, amm_value(b, q, tokens))
+                }
+                None => result(false, None, 0),
+            });
+        }
+        Ok(result(true, None, c.sell_quote(tokens, curve::DEFAULT_FEE_BPS)))
+    }
+
+    async fn quote_exit(&self, _: &Pool, tokens: u64) -> Result<ExitQuote> {
+        let c = *self.curve.lock();
+        if !c.complete {
+            return Ok(ExitQuote {
+                venue: Venue::BondingCurve,
+                value_lamports: c.sell_quote(tokens, curve::DEFAULT_FEE_BPS),
+            });
+        }
+        Ok(match *self.amm.lock() {
+            Some((b, q)) => ExitQuote { venue: Venue::PumpSwap, value_lamports: amm_value(b, q, tokens) },
+            None => ExitQuote { venue: Venue::AwaitingMigration, value_lamports: 0 },
+        })
     }
 
     async fn token_balance(&self, pool: &Pool) -> Result<u64> {
@@ -294,16 +330,53 @@ async fn retry_succeeds_after_transient_failure() {
 }
 
 #[tokio::test]
-async fn curve_completion_flags_position() {
+async fn holds_through_migration_then_sells_on_pumpswap() {
+    let exec = MockExec::new();
+    let mut mgr = PositionManager::new(cfg(), exec.clone());
+    let mut events = mgr.subscribe();
+    let mint = open(&mgr, &exec, 1_000_000_000);
+    let tokens = mgr.get(&mint).unwrap().token_amount;
+    let _opened = events.recv().await;
+
+    // Curve completes; pool not created yet: hold, no sell attempts, not failed.
+    exec.curve.lock().complete = true;
+    for _ in 0..3 {
+        mgr.tick().await;
+    }
+    assert_eq!(exec.sell_count(), 0);
+    let p = mgr.get(&mint).unwrap();
+    assert_eq!(p.status, PositionStatus::Open);
+    assert_eq!(p.venue, Venue::BondingCurve);
+
+    // Pool appears at a price where the position is flat: managed, not sold.
+    *exec.amm.lock() = Some((tokens * 100, 100_000_000_000));
+    mgr.tick().await;
+    assert_eq!(mgr.get(&mint).unwrap().venue, Venue::PumpSwap);
+    assert!(matches!(events.recv().await, Some(PositionEvent::Migrated { .. })));
+    assert_eq!(exec.sell_count(), 0);
+
+    // Price on PumpSwap doubles+: take profit fires and the sell goes to the AMM.
+    *exec.amm.lock() = Some((tokens * 100, 400_000_000_000));
+    mgr.tick().await;
+    let p = mgr.get(&mint).unwrap();
+    assert_eq!(p.status, PositionStatus::Closed);
+    assert!(matches!(p.exit_reason, Some(ExitReason::TakeProfit { .. })), "{:?}", p);
+    assert_eq!(exec.amm_sells.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stop_loss_on_pumpswap() {
     let exec = MockExec::new();
     let mgr = PositionManager::new(cfg(), exec.clone());
     let mint = open(&mgr, &exec, 1_000_000_000);
+    let tokens = mgr.get(&mint).unwrap().token_amount;
     exec.curve.lock().complete = true;
+    // Pool opens well below our cost.
+    *exec.amm.lock() = Some((tokens * 100, 50_000_000_000));
     mgr.tick().await;
-    let pos = mgr.get(&mint).unwrap();
-    assert_eq!(pos.status, PositionStatus::Failed);
-    assert_eq!(pos.exit_reason, Some(ExitReason::CurveComplete));
-    assert_eq!(exec.sell_count(), 0);
+    let p = mgr.get(&mint).unwrap();
+    assert!(matches!(p.exit_reason, Some(ExitReason::StopLoss { .. })), "{:?}", p);
+    assert_eq!(exec.amm_sells.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -474,4 +547,28 @@ async fn no_store_means_no_restore() {
     let exec = MockExec::new();
     let mgr = PositionManager::new(cfg(), exec.clone());
     assert_eq!(mgr.restore().await.unwrap(), RestoreSummary::default());
+}
+
+#[tokio::test]
+async fn legacy_curve_complete_failure_is_reopened_on_restore() {
+    let st = store("legacy");
+    let exec = MockExec::new();
+    let mgr = PositionManager::new(cfg(), exec.clone()).with_store(st.clone());
+    let mint = open(&mgr, &exec, 1_000_000_000);
+    let mut recs = st.load().unwrap();
+    recs[0].status = PositionStatus::Failed;
+    recs[0].exit_reason = Some(ExitReason::CurveComplete);
+    st.save(&recs).unwrap();
+    // And it still parses from the on-disk JSON form older versions wrote.
+    let raw = std::fs::read_to_string(st.path()).unwrap();
+    assert!(raw.contains("\"curve_complete\""), "{}", raw);
+    exec.balances.lock().insert(mint, Some(recs[0].token_amount));
+
+    let mgr2 = PositionManager::new(cfg(), exec.clone()).with_store(st.clone());
+    let s = mgr2.restore().await.unwrap();
+    assert_eq!(s.resumed, 1);
+    assert_eq!(s.failed, 0);
+    let p = mgr2.get(&mint).unwrap();
+    assert_eq!(p.status, PositionStatus::Open);
+    assert_eq!(p.exit_reason, None);
 }

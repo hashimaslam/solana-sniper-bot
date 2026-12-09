@@ -9,8 +9,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use sniper_core::{config::PositionConfig, curve, ExecutionResult, Pool, Result};
-use sniper_executor::Executor;
+use sniper_core::{config::PositionConfig, ExecutionResult, Pool, Result};
+use sniper_executor::{Executor, Venue};
 
 use crate::rules::{self, ExitReason, Mark};
 use crate::store::{PositionRecord, PositionStore};
@@ -42,6 +42,8 @@ pub struct Position {
     pub sell_attempts: u32,
     pub exit_reason: Option<ExitReason>,
     pub proceeds_lamports: Option<u64>,
+    /// Where the position currently trades.
+    pub venue: Venue,
 }
 
 impl Position {
@@ -81,6 +83,7 @@ impl Position {
             sell_attempts: r.sell_attempts,
             exit_reason: r.exit_reason,
             proceeds_lamports: None,
+            venue: Venue::BondingCurve, // re-detected on the first tick
         }
     }
 }
@@ -112,6 +115,8 @@ pub enum PositionEvent {
         cost_lamports: u64,
         proceeds_lamports: u64,
     },
+    /// Bonding curve completed and the position now trades on PumpSwap.
+    Migrated { mint: Pubkey },
     SellFailed {
         mint: Pubkey,
         attempt: u32,
@@ -182,6 +187,15 @@ impl PositionManager {
         for rec in records {
             let mut pos = Position::from_record(rec);
             let mint = pos.pool.token_mint;
+            // Positions an older version gave up on because the curve
+            // completed are sellable on PumpSwap now: manage them again.
+            if pos.status == PositionStatus::Failed
+                && pos.exit_reason == Some(ExitReason::CurveComplete)
+            {
+                info!(mint = %mint, "Reopening position previously failed on curve completion");
+                pos.status = PositionStatus::Open;
+                pos.exit_reason = None;
+            }
             if pos.status == PositionStatus::Failed {
                 warn!(mint = %mint, reason = ?pos.exit_reason, "Restored failed position; needs manual attention");
                 summary.failed += 1;
@@ -252,6 +266,7 @@ impl PositionManager {
                 sell_attempts: 0,
                 exit_reason: None,
                 proceeds_lamports: None,
+                venue: Venue::BondingCurve,
             },
         );
         self.persist();
@@ -321,21 +336,31 @@ impl PositionManager {
     async fn check(&self, mint: Pubkey) {
         let Some(pos) = self.get(&mint) else { return };
 
-        let curve = match self.executor.curve_state(&pos.pool).await {
-            Ok(c) => c,
+        let quote = match self.executor.quote_exit(&pos.pool, pos.token_amount).await {
+            Ok(q) => q,
             Err(e) => {
                 debug!(mint = %mint, error = %e, "Failed to price position, will retry");
                 return;
             }
         };
 
-        if curve.complete {
-            warn!(mint = %mint, "Bonding curve completed; position must be sold on the AMM");
-            self.finish(&mint, ExitReason::CurveComplete, None, PositionStatus::Failed);
-            return;
+        match quote.venue {
+            Venue::AwaitingMigration => {
+                // Nothing can trade it until the pool exists; hold and re-check.
+                debug!(mint = %mint, "Curve complete, waiting for PumpSwap pool");
+                return;
+            }
+            Venue::PumpSwap if pos.venue != Venue::PumpSwap => {
+                info!(mint = %mint, "Position migrated to PumpSwap; managing it there");
+                if let Some(mut p) = self.positions.get_mut(&mint) {
+                    p.venue = Venue::PumpSwap;
+                }
+                self.emit(PositionEvent::Migrated { mint });
+            }
+            _ => {}
         }
 
-        let value = curve.sell_quote(pos.token_amount, curve::DEFAULT_FEE_BPS);
+        let value = quote.value_lamports;
         let peak = pos.peak_value_lamports.max(value);
         let held_secs = pos.opened_at.elapsed().as_secs();
 

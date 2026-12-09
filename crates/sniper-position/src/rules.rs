@@ -14,7 +14,9 @@ pub enum ExitReason {
     StopLoss { pnl_pct: f64 },
     TrailingStop { drawdown_pct: f64 },
     Timeout { held_secs: u64 },
-    /// Bonding curve completed (migrated); can no longer sell into it.
+    /// Legacy: older versions failed positions with this when the curve
+    /// completed. Kept so their state files load; such positions are
+    /// re-opened on restore and sold on PumpSwap.
     CurveComplete,
     Manual,
 }

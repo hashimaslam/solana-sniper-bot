@@ -14,6 +14,7 @@ pump.fun launches tokens on a constant-product bonding curve over virtual reserv
 |---|---|
 | pump | `6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P` |
 | Pump Fees | `pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ` |
+| PumpSwap | `pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA` |
 
 ## Instructions the bot uses
 
@@ -113,10 +114,27 @@ pump.fun launches are often sent as **SIMD-0385 v1 transactions** (version byte 
 - Coin `BFBv71Hsgd4Zp5kAVzVExyrRQqqXvWK4rPTwWvLopump` (Token-2022), as holder `GPnucVh9QnWGHyNBS1uFFJhRKVMXJGignRySoWrihokP`: **both `buy_exact_quote_in_v3` (60.6k CU) and `sell_v3` (56.6k CU) succeeded**.
 - The simulated sell's `TradeEvent` gave a net of 42,624 lamports; our curve model predicted 42,626 (the program rounds protocol and creator fees separately).
 
+## Block 0 tax
+
+Trades in a coin's **creation slot** by anyone other than its `tax_exempt_creator` pay an extra protocol fee, `Global::block0_tax_bps` (bytes 1096..1104 of `Global`). The docs said it would stay 0 until further notice; on 2026-12-09 it was **100 bps**. It applies only while `slot <= bonding_curve.created_at_slot` (curve bytes 166..174; `tax_exempt_creator` is at 174..206). Curves from before the upgrade are 166 bytes and never pay it.
+
+Snipes are exactly the trades that pay it, so `execute_buy` reads the rate live (cached 60s) and adds it to the fee for `min_tokens_out` whenever the buy might land in the creation slot.
+
+## PumpSwap (after migration)
+
+When a curve completes, `migrate_v2` creates the canonical PumpSwap pool:
+
+- **Pool** PDA `["pool", 0u16 LE, pool_authority, mint, WSOL]` on `pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA`, where `pool_authority` = pump PDA `["pool-authority", mint]`
+- **Pricing**: constant product on the **effective** quote reserves, `quote_vault.amount + Pool::virtual_quote_reserves` (a signed i128 that can be negative). Using the raw vault was ~4.6% off on the sampled pool
+- **Fees**: Pump Fees `fee_config` for PumpSwap (`5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx`) has 25 market-cap tiers (market cap = `quote * supply / base`). Example: lp 20 / protocol 5 / creator 75–95 bps around 400–5,000 SOL market cap. Non-canonical pools use the flat rate. Each fee is rounded up separately
+- **Sell**: `sell_v2` (17 accounts). The buyback recipient is the **WSOL ATA** of a buyback wallet, and the user's WSOL ATA must exist. The bot creates it idempotently and closes it after the sell to unwrap the SOL, but only if it didn't exist before (closing would unwrap the wallet's own WSOL too)
+
+Verified against mainnet `sell_v2` `3rNVXVNK7F5Ep9MtU7twH9E9NcrMEHHLaqSqC3BpnXQSN3L46qe7JR5cgiD2uXLntM4vjhwUmrmBFJxgm58uWRLs`: every account matches, and every fee in its `SellEvent` is reproduced to the lamport. In mainnet simulation, the WSOL received equals the program's `user_quote_amount_out` and our re-quote on the executed reserves (diff 0).
+
 ## Snipe flow
 
 1. **Detect** `create` / `create_v2` (Geyser, or `logsSubscribe` + fetch)
 2. **Extract** mint, curve, creator, token program, mayhem flag
 3. **Analyze**: token authorities (SPL Token or Token-2022), age, blacklist
 4. **Buy** with `buy_exact_quote_in_v3`, after an idempotent ATA create
-5. **Manage**: re-price from the curve, exit with `sell_v3`
+5. **Manage**: re-price from the curve and exit with `sell_v3`; after migration, re-price from the PumpSwap pool and exit with `sell_v2`
