@@ -61,6 +61,7 @@ cp config.example.toml config.toml
 # Run
 ./target/release/sniper validate     # check config, shows listener/sender/auto-sell
 ./target/release/sniper listen -d 60 # detect pools only
+./target/release/sniper positions    # show saved positions
 ./target/release/sniper run --dry-run
 ./target/release/sniper run
 ```
@@ -90,6 +91,20 @@ Every tick (`position.poll_interval_ms`), each open position is re-priced as *wh
 
 Failed sells are retried up to `max_sell_retries` times. If the bonding curve completes (the token migrates), the position is flagged for manual handling. Open positions are **not** sold on shutdown.
 
+### Restarts
+
+Positions are saved to `position.state_file` (default `positions.json`) on every change, written atomically. On startup, each saved position is checked against the wallet's on-chain token balance before it's resumed:
+
+| On-chain balance | Action |
+|---|---|
+| > 0 | Resume with the real balance (handles partial sells done by hand) |
+| 0 | Treat as closed and drop it, so it's never sold twice |
+| unreadable | Resume with the saved amount and log a warning |
+
+Hold time and the trailing-stop peak carry over. A position that was mid-sell when the bot stopped goes back to open; the balance check catches a sell that landed. Positions marked failed are kept but never traded automatically.
+
+`sniper positions` prints the state file without touching the network.
+
 ## Checking against mainnet (read-only)
 
 ```bash
@@ -109,7 +124,6 @@ A correct account layout gets past Anchor's account validation; a wrong one fail
 - Sniping carries high risk of rug pulls and failed trades
 - Trades use pump.fun's v3 instructions (`buy_exact_quote_in_v3`, `sell_v3`), checked against the official IDL and a real mainnet `sell_v3`, and simulated on mainnet (see below). Only SOL-paired, non-cashback coins are traded; others are skipped
 - Fees are taken as 1.25% (0.95% protocol + 0.30% creator, the current single tier). If pump.fun adds market-cap tiers, quotes drift until `DEFAULT_FEE_BPS` is updated
-- Positions are held in memory only: if the process restarts, open positions stop being managed
 
 ## License
 

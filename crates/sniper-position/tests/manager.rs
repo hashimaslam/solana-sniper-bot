@@ -14,13 +14,17 @@ use sniper_core::{
     PoolType, Result,
 };
 use sniper_executor::Executor;
-use sniper_position::{ExitReason, PositionEvent, PositionManager, PositionStatus};
+use sniper_position::{
+    ExitReason, PositionEvent, PositionManager, PositionStatus, PositionStore, RestoreSummary,
+};
 
 /// Mock executor whose curve the test can move.
 struct MockExec {
     curve: Mutex<BondingCurveState>,
     sells: Mutex<Vec<(u64, f64)>>,
     fail_sells: AtomicU32,
+    /// Per-mint wallet balances for `token_balance`; `None` = RPC error.
+    balances: Mutex<std::collections::HashMap<Pubkey, Option<u64>>>,
 }
 
 impl MockExec {
@@ -31,6 +35,7 @@ impl MockExec {
             curve: Mutex::new(c),
             sells: Mutex::new(vec![]),
             fail_sells: AtomicU32::new(0),
+            balances: Mutex::new(Default::default()),
         })
     }
 
@@ -84,6 +89,14 @@ impl Executor for MockExec {
         Ok(result(true, None, out))
     }
 
+    async fn token_balance(&self, pool: &Pool) -> Result<u64> {
+        match self.balances.lock().get(&pool.token_mint) {
+            Some(Some(b)) => Ok(*b),
+            Some(None) => Err(Error::Rpc("mock rpc down".into())),
+            None => Ok(0),
+        }
+    }
+
     async fn curve_state(&self, _: &Pool) -> Result<BondingCurveState> {
         Ok(*self.curve.lock())
     }
@@ -125,6 +138,7 @@ fn cfg() -> PositionConfig {
         sell_slippage: 0.25,
         max_sell_retries: 3,
         enabled: true,
+        state_file: String::new(),
     }
 }
 
@@ -320,4 +334,144 @@ async fn run_loop_sells_and_shuts_down() {
         .await
         .expect("run() exits on shutdown")
         .unwrap();
+}
+
+// ---------- persistence ----------
+
+fn store(name: &str) -> PositionStore {
+    let path = std::env::temp_dir()
+        .join(format!("sniper-mgr-{}-{}", name, std::process::id()))
+        .join("positions.json");
+    let _ = std::fs::remove_file(&path);
+    PositionStore::new(path)
+}
+
+#[tokio::test]
+async fn persists_open_and_drops_closed() {
+    let st = store("persist");
+    let exec = MockExec::new();
+    let mgr = PositionManager::new(cfg(), exec.clone()).with_store(st.clone());
+    let a = open(&mgr, &exec, 1_000_000_000);
+    let b = open(&mgr, &exec, 500_000_000);
+    let saved = st.load().unwrap();
+    assert_eq!(saved.len(), 2);
+
+    mgr.close(&a).await.unwrap();
+    let saved = st.load().unwrap();
+    assert_eq!(saved.len(), 1, "closed positions leave the file");
+    assert_eq!(saved[0].pool.token_mint, b);
+    assert_eq!(saved[0].status, PositionStatus::Open);
+}
+
+#[tokio::test]
+async fn peak_is_persisted_for_trailing_stop() {
+    let st = store("peak");
+    let exec = MockExec::new();
+    let mut c = cfg();
+    c.take_profit_pct = 1_000.0;
+    let mgr = PositionManager::new(c, exec.clone()).with_store(st.clone());
+    let mint = open(&mgr, &exec, 1_000_000_000);
+    exec.flow(20_000_000_000);
+    mgr.tick().await;
+    let peak = mgr.get(&mint).unwrap().peak_value_lamports;
+    assert_eq!(st.load().unwrap()[0].peak_value_lamports, peak);
+}
+
+#[tokio::test]
+async fn restore_reconciles_against_chain() {
+    let st = store("restore");
+    let exec = MockExec::new();
+    let (held, sold, unknown, failed);
+    {
+        let mut c = cfg();
+        c.max_sell_retries = 1;
+        let mgr = PositionManager::new(c, exec.clone()).with_store(st.clone());
+        held = open(&mgr, &exec, 1_000_000_000);
+        sold = open(&mgr, &exec, 1_000_000_000);
+        unknown = open(&mgr, &exec, 1_000_000_000);
+        failed = open(&mgr, &exec, 1_000_000_000);
+        // Make `failed` give up after one failed sell.
+        exec.fail_sells.store(1, Ordering::SeqCst);
+        mgr.close(&failed).await.unwrap();
+        assert_eq!(mgr.get(&failed).unwrap().status, PositionStatus::Failed);
+        // Process "crashes" here: mgr dropped without closing anything else.
+    }
+    assert_eq!(st.load().unwrap().len(), 4);
+
+    {
+        let mut b = exec.balances.lock();
+        b.insert(held, Some(777)); // partially sold elsewhere
+        b.insert(sold, Some(0)); // sold while we were down
+        b.insert(unknown, None); // RPC error
+    }
+
+    let mgr2 = PositionManager::new(cfg(), exec.clone()).with_store(st.clone());
+    let summary = mgr2.restore().await.unwrap();
+    assert_eq!(
+        summary,
+        RestoreSummary { resumed: 1, already_closed: 1, unverified: 1, failed: 1 }
+    );
+    assert_eq!(mgr2.get(&held).unwrap().token_amount, 777, "uses on-chain balance");
+    assert!(mgr2.get(&sold).is_none(), "zero balance is not resumed");
+    assert_eq!(mgr2.get(&unknown).unwrap().status, PositionStatus::Open);
+    assert_eq!(mgr2.get(&failed).unwrap().status, PositionStatus::Failed);
+    assert_eq!(mgr2.open_count(), 2);
+    // The file is rewritten without the sold position.
+    assert_eq!(st.load().unwrap().len(), 3);
+
+    // Failed positions are never auto-sold after restore.
+    exec.flow(40_000_000_000);
+    let before = exec.sell_count();
+    mgr2.tick().await;
+    let sold_now: Vec<_> = exec.sells.lock()[before..].to_vec();
+    assert_eq!(sold_now.len(), 2, "only the two open positions hit TP");
+}
+
+#[tokio::test]
+async fn closing_position_is_reopened_on_restore() {
+    // Simulate a crash between "Closing" being written and the sell landing.
+    let st = store("closing");
+    let exec = MockExec::new();
+    let mgr = PositionManager::new(cfg(), exec.clone()).with_store(st.clone());
+    let mint = open(&mgr, &exec, 1_000_000_000);
+    let mut recs = st.load().unwrap();
+    recs[0].status = PositionStatus::Closing;
+    st.save(&recs).unwrap();
+    exec.balances.lock().insert(mint, Some(recs[0].token_amount));
+
+    let mgr2 = PositionManager::new(cfg(), exec.clone()).with_store(st.clone());
+    mgr2.restore().await.unwrap();
+    let p = mgr2.get(&mint).unwrap();
+    assert_eq!(p.status, PositionStatus::Open);
+    assert_eq!(p.sell_attempts, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hold_time_survives_restart() {
+    let st = store("holdtime");
+    let exec = MockExec::new();
+    let mgr = PositionManager::new(cfg(), exec.clone()).with_store(st.clone());
+    let mint = open(&mgr, &exec, 1_000_000_000);
+    // Pretend it was opened 10 minutes ago.
+    let mut recs = st.load().unwrap();
+    recs[0].opened_at_unix -= 600;
+    st.save(&recs).unwrap();
+    exec.balances.lock().insert(mint, Some(recs[0].token_amount));
+
+    let mut c = cfg();
+    c.max_hold_secs = 300;
+    let mgr2 = PositionManager::new(c, exec.clone()).with_store(st.clone());
+    mgr2.restore().await.unwrap();
+    mgr2.tick().await;
+    assert!(matches!(
+        mgr2.get(&mint).unwrap().exit_reason,
+        Some(ExitReason::Timeout { held_secs }) if held_secs >= 600
+    ));
+}
+
+#[tokio::test]
+async fn no_store_means_no_restore() {
+    let exec = MockExec::new();
+    let mgr = PositionManager::new(cfg(), exec.clone());
+    assert_eq!(mgr.restore().await.unwrap(), RestoreSummary::default());
 }

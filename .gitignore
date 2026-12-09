@@ -6,3 +6,7 @@ config.toml
 !config.example.toml
 .env
 .DS_Store
+
+# Runtime position state
+positions.json
+positions.json.tmp

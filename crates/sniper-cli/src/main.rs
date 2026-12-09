@@ -19,7 +19,7 @@ use sniper_executor::{
     Executor, JitoClient, JitoSender, PumpFunExecutor, RaceSender, RpcSender, TxSender,
 };
 use sniper_listener::{GeyserListener, Listener, RpcListener, TransactionEvent};
-use sniper_position::{PositionEvent, PositionManager};
+use sniper_position::{PositionEvent, PositionManager, PositionStore, RestoreSummary};
 
 #[derive(Parser)]
 #[command(name = "sniper")]
@@ -50,6 +50,8 @@ enum Commands {
     /// Validate configuration file
     Validate,
     /// Show detected pools (listen-only mode)
+    /// Show positions saved in the state file
+    Positions,
     Listen {
         /// Duration to listen in seconds
         #[arg(short, long, default_value = "60")]
@@ -85,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Run { dry_run } => run(config, dry_run).await,
         Commands::Balance => balance(config).await,
         Commands::Validate => validate(config),
+        Commands::Positions => positions(config),
         Commands::Listen { duration } => listen(config, duration).await,
     }
 }
@@ -184,8 +187,21 @@ async fn run(config: Config, dry_run: bool) -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let positions = if config.position.enabled {
         let mut mgr = PositionManager::new(config.position.clone(), executor.clone());
+        if !config.position.state_file.is_empty() {
+            mgr = mgr.with_store(PositionStore::new(&config.position.state_file));
+        }
         spawn_position_logger(mgr.subscribe());
         let mgr = Arc::new(mgr);
+        let restored = mgr.restore().await?;
+        if restored != RestoreSummary::default() {
+            info!(
+                resumed = restored.resumed,
+                unverified = restored.unverified,
+                already_closed = restored.already_closed,
+                failed = restored.failed,
+                "Restored saved positions"
+            );
+        }
         tokio::spawn(mgr.clone().run(shutdown_rx));
         Some(mgr)
     } else {
@@ -333,6 +349,42 @@ fn validate(config: Config) -> anyhow::Result<()> {
         println!("Auto-sell: disabled");
     }
 
+    Ok(())
+}
+
+/// Print positions from the state file (no RPC needed).
+fn positions(config: Config) -> anyhow::Result<()> {
+    let path = &config.position.state_file;
+    if path.is_empty() {
+        println!("Position persistence is disabled (position.state_file = \"\")");
+        return Ok(());
+    }
+    let records = PositionStore::new(path).load()?;
+    if records.is_empty() {
+        println!("No saved positions in {}", path);
+        return Ok(());
+    }
+    println!("{} position(s) in {}:\n", records.len(), path);
+    println!("{:<46} {:>8} {:>10} {:>10} {:>8}  OPENED", "MINT", "STATUS", "COST SOL", "LAST SOL", "PNL");
+    for r in records {
+        let pnl = if r.cost_lamports > 0 {
+            (r.last_value_lamports as f64 - r.cost_lamports as f64) / r.cost_lamports as f64 * 100.0
+        } else {
+            0.0
+        };
+        let opened = chrono::DateTime::from_timestamp(r.opened_at_unix, 0)
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_default();
+        println!(
+            "{:<46} {:>8} {:>10.4} {:>10.4} {:>7.1}%  {}",
+            r.pool.token_mint.to_string(),
+            format!("{:?}", r.status).to_lowercase(),
+            r.cost_lamports as f64 / 1e9,
+            r.last_value_lamports as f64 / 1e9,
+            pnl,
+            opened
+        );
+    }
     Ok(())
 }
 

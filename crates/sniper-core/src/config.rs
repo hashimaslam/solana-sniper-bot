@@ -216,6 +216,11 @@ pub struct PositionConfig {
     /// Retries for a failed sell before the position is marked failed
     #[serde(default = "default_retries")]
     pub max_sell_retries: u32,
+
+    /// File where open positions are saved so they survive restarts.
+    /// Empty string disables persistence.
+    #[serde(default = "default_state_file")]
+    pub state_file: String,
 }
 
 impl Default for PositionConfig {
@@ -229,6 +234,7 @@ impl Default for PositionConfig {
             poll_interval_ms: default_poll_interval_ms(),
             sell_slippage: default_sell_slippage(),
             max_sell_retries: default_retries(),
+            state_file: default_state_file(),
         }
     }
 }
@@ -293,6 +299,10 @@ fn default_priority_fee() -> u64 {
 
 fn default_retries() -> u32 {
     3
+}
+
+fn default_state_file() -> String {
+    "positions.json".to_string()
 }
 
 fn default_compute_limit() -> u32 {

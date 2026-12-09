@@ -1,9 +1,9 @@
 //! Position tracking and the auto-sell loop.
 
 use dashmap::DashMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use solana_sdk::pubkey::Pubkey;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -13,9 +13,10 @@ use sniper_core::{config::PositionConfig, curve, ExecutionResult, Pool, Result};
 use sniper_executor::Executor;
 
 use crate::rules::{self, ExitReason, Mark};
+use crate::store::{PositionRecord, PositionStore};
 
 /// Lifecycle of a position.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PositionStatus {
     Open,
@@ -33,6 +34,8 @@ pub struct Position {
     pub token_amount: u64,
     pub cost_lamports: u64,
     pub opened_at: Instant,
+    /// Wall-clock open time, so hold time survives a restart.
+    pub opened_at_unix: i64,
     pub peak_value_lamports: u64,
     pub last_value_lamports: u64,
     pub status: PositionStatus,
@@ -46,6 +49,53 @@ impl Position {
         let v = self.proceeds_lamports.unwrap_or(self.last_value_lamports);
         rules::pct_change(self.cost_lamports, v)
     }
+
+    fn to_record(&self) -> PositionRecord {
+        PositionRecord {
+            pool: self.pool.clone(),
+            token_amount: self.token_amount,
+            cost_lamports: self.cost_lamports,
+            opened_at_unix: self.opened_at_unix,
+            peak_value_lamports: self.peak_value_lamports,
+            last_value_lamports: self.last_value_lamports,
+            status: self.status,
+            sell_attempts: self.sell_attempts,
+            exit_reason: self.exit_reason,
+        }
+    }
+
+    fn from_record(r: PositionRecord) -> Self {
+        // Rebuild the monotonic open time from wall-clock age.
+        let age = (chrono::Utc::now().timestamp() - r.opened_at_unix).max(0) as u64;
+        let now = Instant::now();
+        let opened_at = now.checked_sub(Duration::from_secs(age)).unwrap_or(now);
+        Self {
+            pool: r.pool,
+            token_amount: r.token_amount,
+            cost_lamports: r.cost_lamports,
+            opened_at,
+            opened_at_unix: r.opened_at_unix,
+            peak_value_lamports: r.peak_value_lamports,
+            last_value_lamports: r.last_value_lamports,
+            status: r.status,
+            sell_attempts: r.sell_attempts,
+            exit_reason: r.exit_reason,
+            proceeds_lamports: None,
+        }
+    }
+}
+
+/// What [`PositionManager::restore`] did with each saved position.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct RestoreSummary {
+    /// Resumed with the on-chain balance.
+    pub resumed: usize,
+    /// Balance was zero: sold or moved while the bot was down. Dropped.
+    pub already_closed: usize,
+    /// Balance couldn't be read; resumed with the saved amount.
+    pub unverified: usize,
+    /// Previously failed; kept for manual attention, not traded.
+    pub failed: usize,
 }
 
 /// Events emitted for logging / alerting.
@@ -76,6 +126,9 @@ pub struct PositionManager {
     executor: Arc<dyn Executor>,
     positions: DashMap<Pubkey, Position>,
     events: Option<mpsc::UnboundedSender<PositionEvent>>,
+    store: Option<PositionStore>,
+    /// Serialises writes from concurrent tasks (buys spawn independently).
+    save_lock: Mutex<()>,
 }
 
 impl PositionManager {
@@ -85,7 +138,82 @@ impl PositionManager {
             executor,
             positions: DashMap::new(),
             events: None,
+            store: None,
+            save_lock: Mutex::new(()),
         }
+    }
+
+    /// Persist positions to `store` on every state change.
+    pub fn with_store(mut self, store: PositionStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Write the current snapshot. Closed positions aren't kept on disk.
+    fn persist(&self) {
+        let Some(store) = &self.store else { return };
+        let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let records: Vec<PositionRecord> = self
+            .positions
+            .iter()
+            .filter(|p| p.status != PositionStatus::Closed)
+            .map(|p| p.to_record())
+            .collect();
+        if let Err(e) = store.save(&records) {
+            error!(error = %e, path = %store.path().display(), "Failed to persist positions");
+        }
+    }
+
+    /// Load saved positions and reconcile each against the wallet's actual
+    /// token balance before resuming it:
+    /// - zero balance: it was sold or moved while we were down, so drop it
+    ///   (avoids double-selling)
+    /// - non-zero: resume with the real balance
+    /// - unreadable: resume with the saved amount and warn
+    ///
+    /// `Closing` positions are reset to `Open`; if their sell had landed,
+    /// the balance check catches it.
+    pub async fn restore(&self) -> Result<RestoreSummary> {
+        let Some(store) = &self.store else {
+            return Ok(RestoreSummary::default());
+        };
+        let records = store.load()?;
+        let mut summary = RestoreSummary::default();
+        for rec in records {
+            let mut pos = Position::from_record(rec);
+            let mint = pos.pool.token_mint;
+            if pos.status == PositionStatus::Failed {
+                warn!(mint = %mint, reason = ?pos.exit_reason, "Restored failed position; needs manual attention");
+                summary.failed += 1;
+                self.positions.insert(mint, pos);
+                continue;
+            }
+            match self.executor.token_balance(&pos.pool).await {
+                Ok(0) => {
+                    info!(mint = %mint, "Saved position has no tokens on-chain; treating as closed");
+                    summary.already_closed += 1;
+                    continue;
+                }
+                Ok(balance) => {
+                    if balance != pos.token_amount {
+                        warn!(mint = %mint, saved = pos.token_amount, onchain = balance, "Position size differs on-chain; using on-chain balance");
+                    }
+                    pos.token_amount = balance;
+                    summary.resumed += 1;
+                }
+                Err(e) => {
+                    warn!(mint = %mint, error = %e, "Could not verify balance; resuming with saved amount");
+                    summary.unverified += 1;
+                }
+            }
+            pos.status = PositionStatus::Open;
+            pos.sell_attempts = 0;
+            info!(mint = %mint, tokens = pos.token_amount, cost = pos.cost_lamports, "Position restored");
+            self.positions.insert(mint, pos);
+        }
+        // Rewrite so dropped positions disappear from disk.
+        self.persist();
+        Ok(summary)
     }
 
     /// Receive [`PositionEvent`]s on the returned channel.
@@ -117,6 +245,7 @@ impl PositionManager {
                 token_amount: tokens,
                 cost_lamports: cost,
                 opened_at: Instant::now(),
+                opened_at_unix: chrono::Utc::now().timestamp(),
                 peak_value_lamports: cost,
                 last_value_lamports: cost,
                 status: PositionStatus::Open,
@@ -125,6 +254,7 @@ impl PositionManager {
                 proceeds_lamports: None,
             },
         );
+        self.persist();
         self.emit(PositionEvent::Opened {
             mint,
             tokens,
@@ -213,6 +343,10 @@ impl PositionManager {
             p.last_value_lamports = value;
             p.peak_value_lamports = peak;
         }
+        // The peak drives the trailing stop, so it must survive a restart.
+        if peak > pos.peak_value_lamports {
+            self.persist();
+        }
 
         let mark = Mark {
             cost_lamports: pos.cost_lamports,
@@ -252,6 +386,8 @@ impl PositionManager {
             p.sell_attempts += 1;
             p.clone()
         };
+        // Record Closing before sending, so a crash mid-sell is reconciled on restart.
+        self.persist();
 
         info!(mint = %mint, %reason, attempt = pos.sell_attempts, "Selling position");
         let result = self
@@ -282,6 +418,7 @@ impl PositionManager {
                 PositionStatus::Open // retry on the next tick
             };
         }
+        self.persist();
         self.emit(PositionEvent::SellFailed {
             mint: *mint,
             attempt: pos.sell_attempts,
@@ -304,6 +441,7 @@ impl PositionManager {
             p.proceeds_lamports = proceeds;
             p.cost_lamports
         };
+        self.persist();
         if let Some(proceeds) = proceeds {
             info!(
                 mint = %mint,
