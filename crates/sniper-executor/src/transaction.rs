@@ -150,6 +150,10 @@ pub trait Executor: Send + Sync {
     /// Current on-chain curve state for the pool (used for pricing).
     async fn curve_state(&self, pool: &sniper_core::Pool) -> Result<sniper_core::BondingCurveState>;
 
+    /// Raw token balance the wallet holds for the pool's mint. A missing
+    /// token account is a balance of 0.
+    async fn token_balance(&self, pool: &sniper_core::Pool) -> Result<u64>;
+
     /// Simulate a transaction before execution.
     async fn simulate(
         &self,

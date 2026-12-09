@@ -7,15 +7,18 @@ use solana_sdk::signature::Signature;
 use std::fmt;
 
 /// Represents a detected liquidity pool.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pool {
     /// Pool address
+    #[serde(with = "crate::serde_pubkey")]
     pub address: Pubkey,
 
     /// Token mint address (the token being traded)
+    #[serde(with = "crate::serde_pubkey")]
     pub token_mint: Pubkey,
 
     /// Quote mint (usually SOL or WSOL)
+    #[serde(with = "crate::serde_pubkey")]
     pub quote_mint: Pubkey,
 
     /// Pool type
@@ -34,14 +37,16 @@ pub struct Pool {
     pub created_at: DateTime<Utc>,
 
     /// Creator/deployer address
+    #[serde(with = "crate::serde_pubkey::option", default)]
     pub creator: Option<Pubkey>,
 
     /// Associated bonding curve (for pump.fun)
+    #[serde(with = "crate::serde_pubkey::option", default)]
     pub bonding_curve: Option<Pubkey>,
 
     /// Token program owning `token_mint`. `None` means legacy SPL Token;
     /// pump.fun `create_v2` coins use Token-2022.
-    #[serde(default)]
+    #[serde(with = "crate::serde_pubkey::option", default)]
     pub token_program: Option<Pubkey>,
 
     /// pump.fun mayhem mode coin (non-standard reserves and fees).

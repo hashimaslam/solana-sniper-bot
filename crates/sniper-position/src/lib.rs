@@ -7,6 +7,8 @@
 
 pub mod manager;
 pub mod rules;
+pub mod store;
 
-pub use manager::{Position, PositionEvent, PositionManager, PositionStatus};
+pub use manager::{Position, PositionEvent, PositionManager, PositionStatus, RestoreSummary};
+pub use store::{PositionRecord, PositionStore};
 pub use rules::ExitReason;

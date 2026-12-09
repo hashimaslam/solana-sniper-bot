@@ -141,6 +141,7 @@ pub trait Executor: Send + Sync {
 - Re-prices all positions concurrently every `poll_interval_ms`
 - A `Closing` state prevents double-sells; failed sells are retried, then marked `Failed`
 - Emits `PositionEvent`s (opened / closed / sell failed) for logging or alerts
+- `PositionStore` saves positions to JSON atomically on every change; `restore()` checks each against the on-chain token balance before resuming it
 
 ### sniper-cli
 
@@ -164,7 +165,6 @@ Orchestrates all components:
 Done in phase 2: Geyser gRPC listener, Jito bundles, position management.
 
 1. **Raydium / PumpSwap Support**: Detect and sell after curve migration
-2. **Position persistence**: Survive restarts
 3. **Multi-wallet**: Parallel execution across wallets
 4. **Metrics**: Prometheus/Grafana dashboards
 5. **Telegram Alerts**: Hook into `PositionEvent`

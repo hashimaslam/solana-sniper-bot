@@ -225,14 +225,10 @@ impl PumpFunExecutor {
     }
 
     /// Actual token balance held after a fill (falls back to `fallback`).
-    async fn token_balance(&self, pool: &Pool, fallback: u64) -> u64 {
-        let ata = spl_associated_token_account::get_associated_token_address_with_program_id(
-            &self.wallet.pubkey(),
-            &pool.token_mint,
-            &pool.token_program(),
-        );
-        match self.rpc_client.get_token_account_balance(&ata).await {
-            Ok(b) => b.amount.parse().unwrap_or(fallback),
+    async fn balance_or(&self, pool: &Pool, fallback: u64) -> u64 {
+        match Executor::token_balance(self, pool).await {
+            Ok(b) if b > 0 => b,
+            Ok(_) => fallback, // fill not visible yet at this commitment
             Err(e) => {
                 warn!(error = %e, "Could not read token balance, using quoted amount");
                 fallback
@@ -373,7 +369,7 @@ impl Executor for PumpFunExecutor {
         Ok(match self.submit(&tx, start).await {
             Ok((signature, slot)) => {
                 // Sell what we actually hold, not the quote.
-                let tokens = self.token_balance(pool, min_tokens_out).await;
+                let tokens = self.balance_or(pool, min_tokens_out).await;
                 ExecutionResult {
                     signature,
                     success: true,
@@ -427,6 +423,32 @@ impl Executor for PumpFunExecutor {
             },
             Err((sig, e)) => Self::failed(start, sig, e),
         })
+    }
+
+    async fn token_balance(&self, pool: &Pool) -> Result<u64> {
+        let ata = spl_associated_token_account::get_associated_token_address_with_program_id(
+            &self.wallet.pubkey(),
+            &pool.token_mint,
+            &pool.token_program(),
+        );
+        // Read the raw account so "doesn't exist" is distinguishable from an RPC error.
+        let resp = self
+            .rpc_client
+            .get_account_with_commitment(&ata, self.rpc_client.commitment())
+            .await
+            .map_err(|e| Error::Rpc(format!("Failed to fetch token account: {}", e)))?;
+        match resp.value {
+            None => Ok(0),
+            // Token account layout (SPL and Token-2022): amount at bytes 64..72.
+            Some(acc) if acc.data.len() >= 72 => {
+                Ok(u64::from_le_bytes(acc.data[64..72].try_into().expect("8 bytes")))
+            }
+            Some(acc) => Err(Error::Decode(format!(
+                "token account {} too short: {} bytes",
+                ata,
+                acc.data.len()
+            ))),
+        }
     }
 
     async fn curve_state(&self, pool: &Pool) -> Result<BondingCurveState> {
@@ -583,6 +605,34 @@ mod tests {
         let quote = c.sell_quote(1_000_000_000_000, curve::DEFAULT_FEE_BPS);
         assert_eq!(sell_params(&c, 1_000_000_000_000, 0.0), quote);
         assert!(sell_params(&c, 1_000_000_000_000, 0.2) < quote);
+    }
+
+    fn exec_with_account(value: serde_json::Value) -> PumpFunExecutor {
+        use solana_client::rpc_request::RpcRequest;
+        let mocks = [(RpcRequest::GetAccountInfo, serde_json::json!({"context": {"slot": 1}, "value": value}))]
+            .into_iter()
+            .collect();
+        PumpFunExecutor::new(
+            Arc::new(RpcClient::new_mock_with_mocks("succeeds".into(), mocks)),
+            Arc::new(Keypair::new()),
+            ExecutionConfig::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn token_balance_reads_amount_and_treats_missing_as_zero() {
+        use base64::Engine;
+        let p = pool_for(Pubkey::new_unique(), Some(*programs::TOKEN_2022_PROGRAM));
+        // Token-2022 account with an extension tail: amount still at 64..72.
+        let mut data = vec![0u8; 170];
+        data[64..72].copy_from_slice(&123_456_789u64.to_le_bytes());
+        let acct = serde_json::json!({
+            "data": [base64::engine::general_purpose::STANDARD.encode(&data), "base64"],
+            "executable": false, "lamports": 2_039_280,
+            "owner": programs::TOKEN_2022_PROGRAM.to_string(), "rentEpoch": 0, "space": 170
+        });
+        assert_eq!(exec_with_account(acct).token_balance(&p).await.unwrap(), 123_456_789);
+        assert_eq!(exec_with_account(serde_json::Value::Null).token_balance(&p).await.unwrap(), 0);
     }
 
     #[test]

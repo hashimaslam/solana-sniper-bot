@@ -81,6 +81,9 @@ poll_interval_ms = 1000
 sell_slippage = 0.25
 # Sell retries before giving up
 max_sell_retries = 3
+# Open positions are saved here and resumed (after checking on-chain
+# balances) when the bot restarts. "" disables persistence.
+state_file = "positions.json"
 
 [logging]
 # Log level: trace, debug, info, warn, error
