@@ -23,13 +23,15 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use sniper_core::{
+    amm::{self, AmmFeeTiers, AmmFees, AmmPoolState, AmmReserves, AmmSellQuote},
     config::ExecutionConfig,
     curve::{self, BondingCurveState},
     programs, Error, ExecutionResult, Pool, Result,
 };
 
 use crate::sender::{RpcSender, TxSender};
-use crate::transaction::{Executor, TransactionBuilder};
+use crate::pump_amm;
+use crate::transaction::{Executor, ExitQuote, TransactionBuilder, Venue};
 
 /// Instruction discriminators (current IDL).
 pub mod discriminators {
@@ -157,8 +159,18 @@ pub fn build_sell_instruction(
 
 /// Compute `(quote_in, expected_tokens, min_tokens_out)` for spending `sol_amount`.
 pub fn buy_params(curve: &BondingCurveState, sol_amount: f64, slippage: f64) -> (u64, u64, u64) {
+    buy_params_with_fee(curve, sol_amount, slippage, curve::DEFAULT_FEE_BPS)
+}
+
+/// [`buy_params`] with an explicit fee (e.g. including the block 0 tax).
+pub fn buy_params_with_fee(
+    curve: &BondingCurveState,
+    sol_amount: f64,
+    slippage: f64,
+    fee_bps: u64,
+) -> (u64, u64, u64) {
     let quote_in = (sol_amount * 1e9) as u64;
-    let expected = curve.buy_quote(quote_in, curve::DEFAULT_FEE_BPS);
+    let expected = curve.buy_quote(quote_in, fee_bps);
     (quote_in, expected, curve::with_slippage_down(expected, slippage))
 }
 
@@ -182,12 +194,43 @@ pub fn check_tradeable(curve: &BondingCurveState) -> Result<()> {
     Ok(())
 }
 
+/// Everything needed to price and sell on a PumpSwap pool.
+#[derive(Clone)]
+pub struct AmmMarket {
+    pub address: Pubkey,
+    pub state: AmmPoolState,
+    pub reserves: AmmReserves,
+    pub tiers: AmmFeeTiers,
+}
+
+impl AmmMarket {
+    /// Fees for this pool: market-cap tier for canonical pump pools, flat otherwise.
+    pub fn fees(&self) -> AmmFees {
+        if self.state.creator == pump_amm::pool_authority(&self.state.base_mint) {
+            self.tiers.for_market_cap(self.reserves.market_cap())
+        } else {
+            self.tiers.flat
+        }
+    }
+
+    pub fn sell(&self, tokens: u64) -> AmmSellQuote {
+        amm::sell_quote(
+            &self.reserves,
+            self.fees(),
+            self.state.coin_creator != Pubkey::default(),
+            tokens,
+        )
+    }
+}
+
 /// pump.fun executor for buying and selling tokens.
 pub struct PumpFunExecutor {
     rpc_client: Arc<RpcClient>,
     wallet: Arc<Keypair>,
     config: ExecutionConfig,
     sender: Arc<dyn TxSender>,
+    /// Cached `Global::block0_tax_bps` and when it was read.
+    block0_tax: std::sync::Mutex<Option<(u64, Instant)>>,
 }
 
 impl PumpFunExecutor {
@@ -199,6 +242,7 @@ impl PumpFunExecutor {
             wallet,
             config,
             sender,
+            block0_tax: std::sync::Mutex::new(None),
         }
     }
 
@@ -251,6 +295,151 @@ impl PumpFunExecutor {
             b = b.without_priority_fee();
         }
         b.build(blockhash)
+    }
+
+    /// Fee for our buy, including the block 0 tax when we're buying in the
+    /// coin's creation slot. Snipes are exactly the trades that pay it.
+    /// The tax is read live (pump.fun can change it) and cached for a minute.
+    async fn buy_fee_bps(&self, curve: &BondingCurveState) -> u64 {
+        if curve.created_at_slot == 0 {
+            return curve::DEFAULT_FEE_BPS;
+        }
+        let tax = {
+            let cached = *self.block0_tax.lock().unwrap_or_else(|e| e.into_inner());
+            match cached {
+                Some((bps, at)) if at.elapsed() < Duration::from_secs(60) => bps,
+                _ => {
+                    let global = Pubkey::find_program_address(&[b"global"], &programs::PUMP_FUN_PROGRAM).0;
+                    match self.rpc_client.get_account(&global).await {
+                        Ok(a) => {
+                            let bps = curve::block0_tax_bps(&a.data);
+                            *self.block0_tax.lock().unwrap_or_else(|e| e.into_inner()) = Some((bps, Instant::now()));
+                            bps
+                        }
+                        // Unknown: assume the last value we saw, else 100 bps
+                        // (the live rate when this was written) to stay safe.
+                        Err(_) => cached.map(|(b, _)| b).unwrap_or(100),
+                    }
+                }
+            }
+        };
+        let slot = self.rpc_client.get_slot().await.unwrap_or(0);
+        // We usually land in the creation slot or the one after. Quote with the
+        // tax if there's any chance we land in it: an over-estimated fee only
+        // lowers min_tokens_out a little, an under-estimated one fails the buy.
+        let landing_slot = slot.min(curve.created_at_slot);
+        curve.fee_bps_for(&self.wallet.pubkey().to_bytes(), landing_slot, tax)
+    }
+
+    /// Live state of the mint's canonical PumpSwap pool, or `None` if the
+    /// pool doesn't exist yet (curve complete, migration pending).
+    async fn amm_market(&self, pool: &Pool) -> Result<Option<AmmMarket>> {
+        let pool_addr = pump_amm::canonical_pool(&pool.token_mint);
+        let fee_cfg = pump_amm::amm_fee_config();
+        let accts = self
+            .rpc_client
+            .get_multiple_accounts(&[pool_addr, fee_cfg, pool.token_mint])
+            .await
+            .map_err(|e| Error::Rpc(format!("Failed to fetch PumpSwap pool: {}", e)))?;
+        let (Some(pool_acct), Some(fee_acct), Some(mint_acct)) = (&accts[0], &accts[1], &accts[2]) else {
+            return Ok(None);
+        };
+        let state = AmmPoolState::from_account_data(&pool_acct.data)?;
+        let vaults = self
+            .rpc_client
+            .get_multiple_accounts(&[state.pool_base_token_account, state.pool_quote_token_account])
+            .await
+            .map_err(|e| Error::Rpc(format!("Failed to fetch PumpSwap vaults: {}", e)))?;
+        let amount = |a: &Option<solana_sdk::account::Account>| -> Result<u64> {
+            let d = &a.as_ref().ok_or_else(|| Error::Rpc("PumpSwap vault missing".into()))?.data;
+            d.get(64..72)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+                .ok_or_else(|| Error::Decode("vault too short".into()))
+        };
+        let supply = mint_acct
+            .data
+            .get(36..44)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+            .ok_or_else(|| Error::Decode("mint too short".into()))?;
+        Ok(Some(AmmMarket {
+            address: pool_addr,
+            state,
+            reserves: AmmReserves {
+                base: amount(&vaults[0])?,
+                quote_vault: amount(&vaults[1])?,
+                virtual_quote_reserves: state.virtual_quote_reserves,
+                base_supply: supply,
+            },
+            tiers: AmmFeeTiers::from_account_data(&fee_acct.data)?,
+        }))
+    }
+
+    async fn execute_amm_sell(
+        &self,
+        pool: &Pool,
+        token_amount: u64,
+        slippage: f64,
+        start: Instant,
+    ) -> Result<ExecutionResult> {
+        let Some(m) = self.amm_market(pool).await? else {
+            return Ok(Self::failed(
+                start,
+                Signature::default(),
+                "Curve complete; PumpSwap pool not created yet".into(),
+            ));
+        };
+        if m.state.is_cashback_coin {
+            // sell_v2 fails with CashbackCoinNotSupported (6079) on these.
+            return Err(Error::Execution("Cashback coin pools are not supported".into()));
+        }
+        let quote = m.sell(token_amount);
+        let min_out = curve::with_slippage_down(quote.net, slippage);
+        info!(
+            mint = %pool.token_mint,
+            pool = %m.address,
+            token_amount,
+            expected = quote.net,
+            min_out,
+            "Executing PumpSwap sell"
+        );
+        // Only unwrap to native SOL if we're creating the WSOL account now;
+        // closing a pre-existing one would unwrap the wallet's own WSOL too.
+        let wsol_ata = spl_associated_token_account::get_associated_token_address(
+            &self.wallet.pubkey(),
+            &programs::WSOL_MINT,
+        );
+        let wsol_existed = self
+            .rpc_client
+            .get_account_with_commitment(&wsol_ata, self.rpc_client.commitment())
+            .await
+            .map(|r| r.value.is_some())
+            .unwrap_or(true); // unsure: don't close
+        if wsol_existed {
+            warn!("Wallet already has a WSOL account; PumpSwap proceeds will stay as WSOL");
+        }
+        let ixs = pump_amm::sell_v2_with_unwrap(
+            &self.wallet.pubkey(),
+            &m.address,
+            &m.state,
+            &pool.token_program(),
+            token_amount,
+            min_out,
+            &random_buyback_recipient(),
+            !wsol_existed,
+        )?;
+        let tx = self.build_tx(ixs).await?;
+        Ok(match self.submit(&tx, start).await {
+            Ok((signature, slot)) => ExecutionResult {
+                signature,
+                success: true,
+                tokens_received: None,
+                sol_spent_lamports: min_out,
+                latency_ms: start.elapsed().as_millis() as u64,
+                error: None,
+                confirmed_slot: Some(slot),
+            },
+            Err((sig, e)) => Self::failed(start, sig, e),
+        })
     }
 
     fn failed(start: Instant, signature: Signature, err: String) -> ExecutionResult {
@@ -345,12 +534,15 @@ impl Executor for PumpFunExecutor {
         if let Err(e) = check_tradeable(&curve) {
             return Ok(Self::failed(start, Signature::default(), e.to_string()));
         }
-        let (quote_in, expected, min_tokens_out) = buy_params(&curve, amount_sol, slippage);
+        let fee_bps = self.buy_fee_bps(&curve).await;
+        let (quote_in, expected, min_tokens_out) =
+            buy_params_with_fee(&curve, amount_sol, slippage, fee_bps);
         info!(
             mint = %pool.token_mint,
             quote_in,
             expected_tokens = expected,
             min_tokens_out,
+            fee_bps,
             "Executing pump.fun buy"
         );
 
@@ -392,6 +584,9 @@ impl Executor for PumpFunExecutor {
     ) -> Result<ExecutionResult> {
         let start = Instant::now();
         let curve = self.curve_state(pool).await?;
+        if curve.complete {
+            return self.execute_amm_sell(pool, token_amount, slippage, start).await;
+        }
         check_tradeable(&curve)?;
         let min_sol_output = sell_params(&curve, token_amount, slippage);
         info!(
@@ -423,6 +618,26 @@ impl Executor for PumpFunExecutor {
             },
             Err((sig, e)) => Self::failed(start, sig, e),
         })
+    }
+
+    async fn quote_exit(&self, pool: &Pool, tokens: u64) -> Result<ExitQuote> {
+        let curve = self.curve_state(pool).await?;
+        if !curve.complete {
+            return Ok(ExitQuote {
+                venue: Venue::BondingCurve,
+                value_lamports: curve.sell_quote(tokens, curve::DEFAULT_FEE_BPS),
+            });
+        }
+        match self.amm_market(pool).await? {
+            Some(m) => Ok(ExitQuote {
+                venue: Venue::PumpSwap,
+                value_lamports: m.sell(tokens).net,
+            }),
+            None => Ok(ExitQuote {
+                venue: Venue::AwaitingMigration,
+                value_lamports: 0,
+            }),
+        }
     }
 
     async fn token_balance(&self, pool: &Pool) -> Result<u64> {

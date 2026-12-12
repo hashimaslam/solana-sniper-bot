@@ -304,6 +304,14 @@ pub mod programs {
         pub static ref PUMP_FUN_PROGRAM: Pubkey =
             Pubkey::from_str("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P").unwrap();
 
+        /// PumpSwap (pump.fun AMM) Program, where curves migrate to
+        pub static ref PUMP_AMM_PROGRAM: Pubkey =
+            Pubkey::from_str("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA").unwrap();
+
+        /// Pump Fees Program (fee tiers for pump and PumpSwap)
+        pub static ref PUMP_FEES_PROGRAM: Pubkey =
+            Pubkey::from_str("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ").unwrap();
+
         /// Raydium AMM V4 Program
         pub static ref RAYDIUM_V4_PROGRAM: Pubkey =
             Pubkey::from_str("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8").unwrap();

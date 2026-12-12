@@ -145,6 +145,9 @@ fn spawn_position_logger(mut rx: tokio::sync::mpsc::UnboundedReceiver<PositionEv
                         "[position] closed"
                     );
                 }
+                PositionEvent::Migrated { mint } => {
+                    info!(%mint, "[position] curve completed, now selling on PumpSwap");
+                }
                 PositionEvent::SellFailed { mint, attempt, error, gave_up } => {
                     error!(%mint, attempt, gave_up, error, "[position] sell failed");
                 }

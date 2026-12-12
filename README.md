@@ -45,7 +45,7 @@ High-performance token sniping bot for Solana, specializing in pump.fun pool det
 - **Pump.fun native**: Decodes bonding curve creation, buy, and sell, including v0 transactions with address lookup tables
 - **Curve-accurate pricing**: Buy and sell sizes are quoted from live bonding curve reserves
 - **Jito bundles**: Tip to a random Jito tip account; optionally race a normal RPC send
-- **Auto-sell**: Take-profit, stop-loss, trailing stop, and max hold time, measured on what the position would actually sell for
+- **Auto-sell**: Take-profit, stop-loss, trailing stop, and max hold time, measured on what the position would actually sell for, on the bonding curve or, after migration, on PumpSwap
 - **Configurable strategies**: Token age, liquidity thresholds, creator analysis
 
 ## Quick Start
@@ -89,7 +89,9 @@ Every tick (`position.poll_interval_ms`), each open position is re-priced as *wh
 3. **Take-profit**: value ≥ cost × (1 + `take_profit_pct`/100)
 4. **Timeout**: held for `max_hold_secs`
 
-Failed sells are retried up to `max_sell_retries` times. If the bonding curve completes (the token migrates), the position is flagged for manual handling. Open positions are **not** sold on shutdown.
+Failed sells are retried up to `max_sell_retries` times. Open positions are **not** sold on shutdown.
+
+**After migration:** when a bonding curve completes, the position is held until its PumpSwap pool exists, then managed there with the same rules. It's priced from the pool's reserves and fee tier and sold with PumpSwap `sell_v2`.
 
 ### Restarts
 
@@ -123,7 +125,7 @@ A correct account layout gets past Anchor's account validation; a wrong one fail
 - Always test on devnet first
 - Sniping carries high risk of rug pulls and failed trades
 - Trades use pump.fun's v3 instructions (`buy_exact_quote_in_v3`, `sell_v3`), checked against the official IDL and a real mainnet `sell_v3`, and simulated on mainnet (see below). Only SOL-paired, non-cashback coins are traded; others are skipped
-- Fees are taken as 1.25% (0.95% protocol + 0.30% creator, the current single tier). If pump.fun adds market-cap tiers, quotes drift until `DEFAULT_FEE_BPS` is updated
+- Bonding-curve fees are 1.25% (0.95% protocol + 0.30% creator, the current single tier), plus pump.fun's **block 0 tax** (read live, 1% when this was written) when buying in a coin's creation slot. PumpSwap fees use the live market-cap tiers
 
 ## License
 

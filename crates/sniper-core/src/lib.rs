@@ -3,6 +3,7 @@
 //! Core types, configuration, and error handling for the Solana sniper bot.
 //! This crate provides the foundational building blocks used across all other crates.
 
+pub mod amm;
 pub mod config;
 pub mod curve;
 pub mod error;

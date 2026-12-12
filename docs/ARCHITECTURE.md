@@ -138,7 +138,7 @@ pub trait Executor: Send + Sync {
 `PositionManager` tracks filled buys and sells them automatically:
 - Exit rules (`rules.rs`) are pure functions: stop-loss, trailing stop, take-profit, timeout
 - Positions are valued at the full-bag sell quote, so fees and price impact are included
-- Re-prices all positions concurrently every `poll_interval_ms`
+- Re-prices all positions concurrently every `poll_interval_ms` through `Executor::quote_exit`, which picks the venue (bonding curve, PumpSwap, or waiting for migration)
 - A `Closing` state prevents double-sells; failed sells are retried, then marked `Failed`
 - Emits `PositionEvent`s (opened / closed / sell failed) for logging or alerts
 - `PositionStore` saves positions to JSON atomically on every change; `restore()` checks each against the on-chain token balance before resuming it
@@ -164,7 +164,7 @@ Orchestrates all components:
 
 Done in phase 2: Geyser gRPC listener, Jito bundles, position management.
 
-1. **Raydium / PumpSwap Support**: Detect and sell after curve migration
+1. **PumpSwap buys**: snipe coins that have already migrated
 3. **Multi-wallet**: Parallel execution across wallets
 4. **Metrics**: Prometheus/Grafana dashboards
 5. **Telegram Alerts**: Hook into `PositionEvent`
