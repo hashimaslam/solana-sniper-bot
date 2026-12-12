@@ -107,6 +107,18 @@ Hold time and the trailing-stop peak carry over. A position that was mid-sell wh
 
 `sniper positions` prints the state file without touching the network.
 
+## Listener choice: RPC vs Geyser
+
+Measured against public mainnet RPC (`sniper listen`), 2026-12-12:
+
+| | RPC WebSocket (`logsSubscribe`) |
+|---|---|
+| Launches detected | 25–47 per minute, all verified on-chain |
+| Detection lag after the create lands | median 4–19 slots (≈2–8 s), p90 19–30, max 48–209 |
+| Connection | the public endpoint closes the socket every ~20–60 s; the bot reconnects in 250 ms |
+
+So the RPC listener is fine for **testing and watching**, but it **can't snipe**: the creation slot (and the block 0 tax window) is long gone by the time a launch is seen. For live sniping configure `[geyser]`, which streams the full transaction with no fetch. `sniper listen` prints the lag distribution and warns when the median is a slot or more.
+
 ## Checking against mainnet (read-only)
 
 ```bash

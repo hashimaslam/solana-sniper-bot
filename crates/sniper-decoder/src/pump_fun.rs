@@ -75,6 +75,10 @@ fn read_prefix<T: BorshDeserialize>(data: &[u8], what: &str) -> Result<T> {
     T::deserialize(&mut slice).map_err(|e| Error::Decode(format!("Failed to parse {}: {}", what, e)))
 }
 
+/// `getTransaction` attempts for a transaction seen via logsSubscribe.
+const FETCH_ATTEMPTS: u32 = 4;
+const FETCH_RETRY_MS: u64 = 250;
+
 /// pump.fun decoder implementation.
 pub struct PumpFunDecoder {
     rpc_client: Arc<RpcClient>,
@@ -281,16 +285,29 @@ impl Decoder for PumpFunDecoder {
             // 1 = accept SIMD-0385 v1 transactions, which pump.fun launches use.
             max_supported_transaction_version: Some(1),
         };
-        let fetched = match self
-            .rpc_client
-            .get_transaction_with_config(&tx.signature, config)
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(error = %e, "Failed to fetch transaction");
-                return Ok(vec![]);
+        // A notification can arrive before the node serving `getTransaction`
+        // has the transaction (RPC pools are load-balanced), which shows up as
+        // a `null` result. Retry briefly before giving up.
+        let mut fetched = None;
+        for attempt in 0..FETCH_ATTEMPTS {
+            match self
+                .rpc_client
+                .get_transaction_with_config(&tx.signature, config)
+                .await
+            {
+                Ok(t) => {
+                    fetched = Some(t);
+                    break;
+                }
+                Err(e) if attempt + 1 < FETCH_ATTEMPTS => {
+                    debug!(error = %e, attempt, "Transaction not available yet, retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(FETCH_RETRY_MS)).await;
+                }
+                Err(e) => warn!(error = %e, signature = %tx.signature, "Failed to fetch transaction"),
             }
+        }
+        let Some(fetched) = fetched else {
+            return Ok(vec![]);
         };
 
         let mut loaded = Vec::new();

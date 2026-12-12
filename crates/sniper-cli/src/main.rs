@@ -160,6 +160,62 @@ fn lamports_to_sol(l: u64) -> f64 {
     l as f64 / 1e9
 }
 
+/// Shared handles for processing one detected transaction.
+#[derive(Clone)]
+struct PipelineCtx {
+    decoder: Arc<PumpFunDecoder>,
+    analyzer: Arc<StrategyAnalyzer>,
+    executor: Arc<dyn Executor>,
+    positions: Option<Arc<PositionManager>>,
+    slippage: f64,
+    dry_run: bool,
+}
+
+impl PipelineCtx {
+    /// Decode, analyze, and (unless dry-run) buy every pool created in `tx`.
+    async fn handle(self, tx: sniper_core::ParsedTransaction) {
+        let instructions = match self.decoder.decode(&tx).await {
+            Ok(ixs) => ixs,
+            Err(e) => {
+                debug!(error = %e, "Failed to decode transaction");
+                return;
+            }
+        };
+        for ix in instructions {
+            let DecodedInstruction::PoolCreation(event) = ix else { continue };
+            let pool = event.pool;
+            info!(pool = %pool.address, mint = %pool.token_mint, pool_type = %pool.pool_type, "New pool detected");
+
+            let analysis = match self.analyzer.analyze(&pool).await {
+                Ok(a) => a,
+                Err(e) => {
+                    error!(error = %e, "Analysis failed");
+                    continue;
+                }
+            };
+            if !analysis.should_snipe {
+                info!(reasons = ?analysis.reasons, "Pool rejected by strategy");
+                continue;
+            }
+            info!(confidence = analysis.confidence, amount = analysis.recommended_amount_sol, "Pool approved");
+            if self.dry_run {
+                info!("Dry run mode, skipping execution");
+                continue;
+            }
+            match self.executor.execute_buy(&pool, analysis.recommended_amount_sol, self.slippage).await {
+                Ok(r) if r.success => {
+                    info!(signature = %r.signature, tokens = r.tokens_received, latency_ms = r.latency_ms, "Snipe successful");
+                    if let Some(p) = &self.positions {
+                        p.open(pool, &r);
+                    }
+                }
+                Ok(r) => error!(error = ?r.error, latency_ms = r.latency_ms, "Snipe failed"),
+                Err(e) => error!(error = %e, "Snipe errored"),
+            }
+        }
+    }
+}
+
 /// Run the sniper bot.
 async fn run(config: Config, dry_run: bool) -> anyhow::Result<()> {
     info!(dry_run, "Starting sniper bot");
@@ -243,54 +299,18 @@ async fn run(config: Config, dry_run: bool) -> anyhow::Result<()> {
             TransactionEvent::Transaction(tx) => tx,
         };
 
-        let instructions = match decoder.decode(&tx).await {
-            Ok(ixs) => ixs,
-            Err(e) => {
-                debug!(error = %e, "Failed to decode transaction");
-                continue;
-            }
+        // Each transaction is handled on its own task: decoding can need an
+        // RPC fetch (with retries), and one slow fetch must not delay the
+        // launches queued behind it.
+        let ctx = PipelineCtx {
+            decoder: decoder.clone(),
+            analyzer: analyzer.clone(),
+            executor: executor.clone(),
+            positions: positions.clone(),
+            slippage: config.strategy.slippage,
+            dry_run,
         };
-
-        for ix in instructions {
-            let DecodedInstruction::PoolCreation(event) = ix else { continue };
-            let pool = event.pool;
-            info!(pool = %pool.address, mint = %pool.token_mint, pool_type = %pool.pool_type, "New pool detected");
-
-            let analysis = match analyzer.analyze(&pool).await {
-                Ok(a) => a,
-                Err(e) => {
-                    error!(error = %e, "Analysis failed");
-                    continue;
-                }
-            };
-            if !analysis.should_snipe {
-                info!(reasons = ?analysis.reasons, "Pool rejected by strategy");
-                continue;
-            }
-            info!(confidence = analysis.confidence, amount = analysis.recommended_amount_sol, "Pool approved");
-
-            if dry_run {
-                info!("Dry run mode, skipping execution");
-                continue;
-            }
-
-            // Execute off the event loop so detection keeps flowing.
-            let executor = executor.clone();
-            let positions = positions.clone();
-            let slippage = config.strategy.slippage;
-            tokio::spawn(async move {
-                match executor.execute_buy(&pool, analysis.recommended_amount_sol, slippage).await {
-                    Ok(r) if r.success => {
-                        info!(signature = %r.signature, tokens = r.tokens_received, latency_ms = r.latency_ms, "Snipe successful");
-                        if let Some(p) = positions {
-                            p.open(pool, &r);
-                        }
-                    }
-                    Ok(r) => error!(error = ?r.error, latency_ms = r.latency_ms, "Snipe failed"),
-                    Err(e) => error!(error = %e, "Snipe errored"),
-                }
-            });
-        }
+        tokio::spawn(ctx.handle(tx));
     }
 
     listener.stop().await?;
@@ -402,7 +422,10 @@ async fn listen(config: Config, duration: u64) -> anyhow::Result<()> {
     let mut rx = listener.start().await?;
 
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(duration);
+    // Decode concurrently (fetches can be slow); results come back on a channel.
+    let (found_tx, mut found_rx) = tokio::sync::mpsc::unbounded_channel::<(sniper_core::PoolCreationEvent, Option<u64>)>();
     let mut pool_count = 0;
+    let mut lags: Vec<u64> = Vec::new();
 
     loop {
         tokio::select! {
@@ -410,24 +433,43 @@ async fn listen(config: Config, duration: u64) -> anyhow::Result<()> {
                 info!(pools_detected = pool_count, "Listen duration expired");
                 break;
             }
+            Some((event, now_slot)) = found_rx.recv() => {
+                pool_count += 1;
+                // Slots between the create landing and us decoding it.
+                let lag = match now_slot {
+                    Some(now) => {
+                        let l = now.saturating_sub(event.slot);
+                        lags.push(l);
+                        l.to_string()
+                    }
+                    None => "?".into(),
+                };
+                println!(
+                    "[{}] Pool #{}: {} | Mint: {} | Type: {} | lag {} slots",
+                    chrono::Utc::now().format("%H:%M:%S"),
+                    pool_count,
+                    event.pool.address,
+                    event.pool.token_mint,
+                    event.pool.pool_type,
+                    lag
+                );
+            }
             event = rx.recv() => {
                 match event {
                     Some(TransactionEvent::Transaction(tx)) => {
-                        if let Ok(instructions) = decoder.decode(&tx).await {
-                            for ix in instructions {
-                                if let DecodedInstruction::PoolCreation(event) = ix {
-                                    pool_count += 1;
-                                    println!(
-                                        "[{}] Pool #{}: {} | Mint: {} | Type: {}",
-                                        chrono::Utc::now().format("%H:%M:%S"),
-                                        pool_count,
-                                        event.pool.address,
-                                        event.pool.token_mint,
-                                        event.pool.pool_type
-                                    );
+                        let decoder = decoder.clone();
+                        let rpc = rpc_client.clone();
+                        let found_tx = found_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(instructions) = decoder.decode(&tx).await {
+                                for ix in instructions {
+                                    if let DecodedInstruction::PoolCreation(event) = ix {
+                                        let now = rpc.get_slot().await.ok();
+                                        let _ = found_tx.send((event, now));
+                                    }
                                 }
                             }
-                        }
+                        });
                     }
                     Some(TransactionEvent::Connected) => {
                         println!("Connected ({})", listener.name());
@@ -445,6 +487,19 @@ async fn listen(config: Config, duration: u64) -> anyhow::Result<()> {
 
     listener.stop().await?;
     println!("\nTotal pools detected: {}", pool_count);
+    if !lags.is_empty() {
+        lags.sort_unstable();
+        let pct = |p: usize| lags[(lags.len() - 1) * p / 100];
+        println!(
+            "Detection lag (slots after the create landed): median {}, p90 {}, max {}  (1 slot ≈ 400ms)",
+            pct(50),
+            pct(90),
+            lags[lags.len() - 1]
+        );
+        if pct(50) >= 1 {
+            println!("Creation-slot buys are not reachable at this lag; use Geyser ([geyser]) for sniping.");
+        }
+    }
 
     Ok(())
 }

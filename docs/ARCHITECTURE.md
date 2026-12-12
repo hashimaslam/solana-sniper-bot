@@ -53,7 +53,7 @@ Foundation crate providing:
 
 Transaction streaming via:
 - **Geyser gRPC** (`GeyserListener`): Yellowstone `Subscribe` stream filtered on the watched programs (`account_include`, non-vote, non-failed). Each update carries the full transaction, which is turned into a bincode `VersionedTransaction` plus the resolved account keys (static, then ALT writable, then ALT readonly). Sends the `x-token` auth header, replies to server pings, and reconnects with exponential backoff (0.5s to 30s).
-- **RPC WebSocket** (`RpcListener`): `logsSubscribe` fallback. Delivers only the signature, so the decoder fetches the transaction.
+- **RPC WebSocket** (`RpcListener`): `logsSubscribe` fallback. Delivers only the signature and log lines, so the decoder fetches the transaction. pump.fun produces a few hundred notifications per second, nearly all trades, so the listener forwards only successful transactions whose logs contain `Instruction: Create` / `Instruction: CreateV2`. It never blocks the socket on a slow consumer (full queue = drop and count). It reconnects with a 250 ms backoff, because the public endpoint drops connections every minute or so. Too slow to snipe (measured median lag 4–19 slots), so use it for monitoring.
 
 The CLI uses Geyser when `[geyser]` is configured. Protos are vendored in `crates/sniper-listener/proto` and compiled by `build.rs`.
 
