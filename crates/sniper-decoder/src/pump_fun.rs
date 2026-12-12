@@ -154,13 +154,17 @@ impl PumpFunDecoder {
             "Detected pump.fun token creation"
         );
 
+        let launch = sniper_core::BondingCurveState::initial();
         let pool = Pool {
             address: bonding_curve,
             token_mint: mint,
             quote_mint,
             pool_type: PoolType::PumpFun,
-            initial_liquidity_lamports: 0, // Will be updated from on-chain data
-            token_reserve: 0,
+            // A pump.fun curve's depth at launch is its virtual SOL reserve
+            // (every curve starts identical); it is never 0. Leaving 0 here
+            // made `min_liquidity_sol` reject every launch.
+            initial_liquidity_lamports: launch.virtual_sol_reserves,
+            token_reserve: launch.real_token_reserves,
             creation_slot: slot,
             created_at: Utc::now(),
             creator: Some(args.creator),
@@ -348,7 +352,7 @@ impl Decoder for PumpFunDecoder {
             token_mint: Pubkey::default(), // Would need mint tracking
             quote_mint: *programs::WSOL_MINT,
             pool_type: PoolType::PumpFun,
-            initial_liquidity_lamports: curve_data.real_sol_reserves,
+            initial_liquidity_lamports: curve_data.virtual_sol_reserves,
             token_reserve: curve_data.real_token_reserves,
             creation_slot: 0,
             created_at: Utc::now(),
@@ -446,6 +450,9 @@ mod tests {
                 assert_eq!(ev.pool.creator, Some(CREATOR));
                 assert_eq!(ev.pool.token_program, Some(accts[9]));
                 assert_eq!(ev.slot, 77);
+                // Launch depth = the curve's virtual SOL (30 SOL), never 0:
+                // 0 made the default min_liquidity_sol reject every launch.
+                assert_eq!(ev.pool.liquidity_sol(), 30.0);
             }
             other => panic!("{:?}", other),
         }

@@ -180,6 +180,28 @@ impl BondingCurveState {
         net.min(self.real_sol_reserves)
     }
 
+    /// The curve as it would be if a buy that put `sol_in_curve` lamports in
+    /// and took `tokens_out` out had also happened.
+    ///
+    /// Constant-product reserves depend only on the net tokens outstanding,
+    /// not on trade order, so this is the state a real buyer would face. Paper
+    /// trading needs it: our simulated buy never lands, so the live curve
+    /// lacks our SOL, and once real holders sell out it would value our
+    /// tokens at ~0.
+    pub fn with_phantom_buy(&self, sol_in_curve: u64, tokens_out: u64) -> Self {
+        let mut c = *self;
+        c.virtual_sol_reserves = c.virtual_sol_reserves.saturating_add(sol_in_curve);
+        c.real_sol_reserves = c.real_sol_reserves.saturating_add(sol_in_curve);
+        c.virtual_token_reserves = c.virtual_token_reserves.saturating_sub(tokens_out);
+        c.real_token_reserves = c.real_token_reserves.saturating_sub(tokens_out);
+        c
+    }
+
+    /// Lamports that entered the curve (fee excluded) for a buy of `sol_in`.
+    pub fn buy_net_sol(sol_in: u64, fee_bps: u64) -> u64 {
+        ((sol_in as u128 * BPS_DENOMINATOR as u128) / (BPS_DENOMINATOR as u128 + fee_bps as u128)) as u64
+    }
+
     /// Spot price in lamports per raw token unit.
     pub fn spot_price(&self) -> f64 {
         if self.virtual_token_reserves == 0 {
@@ -250,6 +272,24 @@ mod tests {
         let data = include_bytes!("../tests/fixtures/curve_token_quoted.bin");
         let c = BondingCurveState::from_account_data(data).unwrap();
         assert!(!c.is_sol_quoted());
+    }
+
+    #[test]
+    fn phantom_buy_keeps_our_sol_in_the_curve() {
+        let launch = BondingCurveState::initial();
+        let sol = 100_000_000; // 0.1 SOL
+        let tokens = launch.buy_quote(sol, DEFAULT_FEE_BPS);
+        let net = BondingCurveState::buy_net_sol(sol, DEFAULT_FEE_BPS);
+        // Everyone else sold out: the live curve is back at launch state.
+        // Without our buy, our tokens are worth nothing...
+        assert_eq!(launch.sell_quote(tokens, DEFAULT_FEE_BPS), 0);
+        // ...with it, we get our SOL back less two fees.
+        let back = launch.with_phantom_buy(net, tokens).sell_quote(tokens, DEFAULT_FEE_BPS);
+        let expected = sol as f64 / (1.0125 * 1.0125);
+        assert!((back as f64 - expected).abs() / expected < 0.001, "{back} vs {expected}");
+        // Applying the buy matches the program's own post-buy reserves.
+        let after = launch.with_phantom_buy(net, tokens);
+        assert_eq!(after.virtual_sol_reserves, launch.virtual_sol_reserves + net);
     }
 
     #[test]

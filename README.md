@@ -107,6 +107,20 @@ Hold time and the trailing-stop peak carry over. A position that was mid-sell wh
 
 `sniper positions` prints the state file without touching the network.
 
+## Paper trading on mainnet
+
+```bash
+sniper -c config.toml paper -d 600 --sim-wallet <ANY_SOL_FUNDED_ADDRESS> --report paper.json
+```
+
+Runs the real pipeline on live launches: listener, decoder, strategy, and position rules. Nothing is signed or sent, and no keypair is needed.
+
+- **Buys:** the exact live-bot transaction, run through mainnet `simulateTransaction` as `--sim-wallet` (it only has to hold SOL). The fill is what the simulation delivered, so fees, slippage limits and the block 0 tax are all real.
+- **Sells:** filled at the exit quote when a rule fires. Our own simulated buy is applied to the live curve first, because it never landed on-chain.
+- **Report:** detection → approval → fill funnel, entry lag and price vs launch, exits by reason, realized/unrealized P&L and network fees. `--report` saves every fill as JSON.
+
+Not modelled: Jito tips, token-account rent, and the price impact of our own sells on other traders.
+
 ## Listener choice: RPC vs Geyser
 
 Measured against public mainnet RPC (`sniper listen`), 2026-12-12:
