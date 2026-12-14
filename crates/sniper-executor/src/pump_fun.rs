@@ -300,7 +300,7 @@ impl PumpFunExecutor {
     /// Fee for our buy, including the block 0 tax when we're buying in the
     /// coin's creation slot. Snipes are exactly the trades that pay it.
     /// The tax is read live (pump.fun can change it) and cached for a minute.
-    async fn buy_fee_bps(&self, curve: &BondingCurveState) -> u64 {
+    pub async fn buy_fee_bps(&self, curve: &BondingCurveState) -> u64 {
         if curve.created_at_slot == 0 {
             return curve::DEFAULT_FEE_BPS;
         }
@@ -323,12 +323,11 @@ impl PumpFunExecutor {
                 }
             }
         };
-        let slot = self.rpc_client.get_slot().await.unwrap_or(0);
-        // We usually land in the creation slot or the one after. Quote with the
-        // tax if there's any chance we land in it: an over-estimated fee only
-        // lowers min_tokens_out a little, an under-estimated one fails the buy.
-        let landing_slot = slot.min(curve.created_at_slot);
-        curve.fee_bps_for(&self.wallet.pubkey().to_bytes(), landing_slot, tax)
+        // The tax applies only while the chain is still in the creation slot.
+        // If we can't read the slot, assume we might be (an over-estimated fee
+        // only lowers min_tokens_out a little; an under-estimated one fails).
+        let slot = self.rpc_client.get_slot().await.unwrap_or(curve.created_at_slot);
+        curve.fee_bps_for(&self.wallet.pubkey().to_bytes(), slot, tax)
     }
 
     /// Live state of the mint's canonical PumpSwap pool, or `None` if the

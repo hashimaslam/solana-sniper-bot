@@ -21,6 +21,8 @@ use sniper_executor::{
 use sniper_listener::{GeyserListener, Listener, RpcListener, TransactionEvent};
 use sniper_position::{PositionEvent, PositionManager, PositionStore, RestoreSummary};
 
+mod paper;
+
 #[derive(Parser)]
 #[command(name = "sniper")]
 #[command(about = "High-performance Solana token sniping bot", long_about = None)]
@@ -49,9 +51,26 @@ enum Commands {
     Balance,
     /// Validate configuration file
     Validate,
-    /// Show detected pools (listen-only mode)
     /// Show positions saved in the state file
     Positions,
+    /// Paper-trade live mainnet: real detection, strategy and exit rules;
+    /// buys are mainnet simulations, sells fill at live quotes. Nothing is
+    /// signed or sent, and no keypair is needed.
+    Paper {
+        /// How long to run, in seconds
+        #[arg(short, long, default_value = "600")]
+        duration: u64,
+        /// Any SOL-funded wallet to simulate buys as (it never signs anything)
+        #[arg(long)]
+        sim_wallet: String,
+        /// Write the full journal (every fill) as JSON here
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Stop opening new positions after this many buys (0 = no limit)
+        #[arg(long, default_value = "0")]
+        max_buys: usize,
+    },
+    /// Show detected pools (listen-only mode)
     Listen {
         /// Duration to listen in seconds
         #[arg(short, long, default_value = "60")]
@@ -89,6 +108,9 @@ async fn main() -> anyhow::Result<()> {
         Commands::Validate => validate(config),
         Commands::Positions => positions(config),
         Commands::Listen { duration } => listen(config, duration).await,
+        Commands::Paper { duration, sim_wallet, report, max_buys } => {
+            paper::run(config, duration, &sim_wallet, report, max_buys).await
+        }
     }
 }
 
